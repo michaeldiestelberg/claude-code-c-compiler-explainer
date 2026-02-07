@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>How Claude (Agent Teams) Built a C Compiler — An Interactive Explainer</title>
+  <meta name="description" content="Interactive explainer for how Claude organized itself inside a simple Claude Code agent-team harness to build a Rust-based C compiler."/>
+  <link rel="stylesheet" href="./styles.css"/>
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__left">
+      <div class="logo" aria-hidden="true">CCC</div>
+      <div>
+        <div class="title">How Claude Built a C Compiler (with Agent Teams)</div>
+        <div class="subtitle">An interactive, source-linked explainer of the Claude Code harness + multi-agent workflow</div>
+      </div>
+    </div>
+
+    <div class="topbar__right">
+      <button id="themeToggle" class="btn btn--ghost" type="button" aria-label="Toggle theme">
+        <span class="btn__icon" aria-hidden="true">◐</span>
+        <span class="btn__label">Theme</span>
+      </button>
+      <a class="btn" href="#simulator">Open simulator</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="sidebar" aria-label="Page navigation">
+      <div class="sidebar__section">
+        <div class="sidebar__label">Sections</div>
+        <a class="navlink" href="#overview">Overview</a>
+        <a class="navlink" href="#harness">The harness loop</a>
+        <a class="navlink" href="#parallel">Parallel agents & Git coordination</a>
+        <a class="navlink" href="#self-org">How agents self-organize</a>
+        <a class="navlink" href="#quality">Keeping agents on-track</a>
+        <a class="navlink" href="#kernel">Making the Linux kernel “parallelizable”</a>
+        <a class="navlink" href="#roles">Specialized roles</a>
+        <a class="navlink" href="#gotchas">Gotchas & learnings</a>
+        <a class="navlink" href="#simulator">Interactive simulator</a>
+        <a class="navlink" href="#references">References</a>
+      </div>
+
+      <div class="sidebar__section">
+        <div class="sidebar__label">Quick ideas to steal</div>
+        <ul class="bullets">
+          <li>Use Git as a coordination primitive (locks + merges).</li>
+          <li>Design logs for <code>grep</code>: small output, big logfile.</li>
+          <li>Default to “fast sampling” tests to avoid time blindness.</li>
+          <li>Make “giant tasks” decomposable (e.g., with an oracle).</li>
+        </ul>
+      </div>
+    </nav>
+
+    <main id="main" class="content">
+      <section id="overview" class="section">
+        <h2>Overview</h2>
+        <p>
+          This page explains (in human terms) how <strong>Claude, running inside Claude Code</strong>, organized itself to build
+          a large Rust-based C compiler using a <strong>very simple agent-team harness</strong>.
+          The harness ran Claude in an infinite loop and scaled up to many parallel Claude instances working on the same Git repository.
+        </p>
+
+        <div class="callout">
+          <div class="callout__title">Scope</div>
+          <p class="callout__body">
+            This explainer is based on the public Anthropic engineering write-up and the public compiler repository.
+            Where the original author did not publish exact prompt files or scripts, this site uses <em>clearly labeled reconstructions</em>
+            and focuses on the observable workflow and coordination mechanisms.
+          </p>
+        </div>
+
+        <div class="grid2">
+          <div class="card">
+            <div class="card__title">What was built</div>
+            <p class="card__body">
+              A dependency-light, from-scratch Rust C compiler targeting multiple architectures, intended to compile large real-world programs —
+              including a Linux kernel build (with some caveats).
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="card__title">How it was built</div>
+            <p class="card__body">
+              Many Claude Code sessions ran in containers, all pushing to a shared upstream Git repo.
+              Agents “claimed” work by creating lock files inside a <code>current_tasks/</code> folder, then merged and pushed their changes.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="harness" class="section">
+        <h2>The harness loop</h2>
+
+        <p>
+          The core idea: <strong>never let the agent stop</strong>. When one Claude Code session finishes, it immediately starts a new one.
+          Output from each session is written to a logfile tied to the current Git commit hash.
+        </p>
+
+        <div class="codeblock">
+          <div class="codeblock__header">
+            <div class="codeblock__title">Minimal “run forever” harness</div>
+            <button class="btn btn--ghost copyBtn" type="button" data-copy-target="#code-loop">Copy</button>
+          </div>
+          <pre><code id="code-loop" class="language-bash">#!/bin/bash
+
+while true; do
+  COMMIT=$(git rev-parse --short=6 HEAD)
+  LOGFILE="agent_logs/agent_${COMMIT}.log"
+  claude --dangerously-skip-permissions \
+         -p "$(cat AGENT_PROMPT.md)" \
+         --model claude-opus-X-Y &amp;&gt; "$LOGFILE"
+done</code></pre>
+          <div class="codeblock__note">
+            The write-up mentions one “oops” where an agent ran <code>pkill -9 bash</code> and killed its own harness process. The loop ends… because Bash is gone.
+          </div>
+        </div>
+
+        <details class="details">
+          <summary>What lives in <code>AGENT_PROMPT.md</code>?</summary>
+          <div class="details__body">
+            <p>
+              The blog describes the prompt at a high level: tell Claude the goal, and explicitly instruct it to
+              break work into small pieces, track what it’s doing, decide what’s next, and keep iterating.
+            </p>
+            <p class="muted">
+              The exact file contents weren’t published in the post. Below is a <strong>plausible structure</strong> (reconstruction),
+              not a verbatim prompt.
+            </p>
+
+            <div class="codeblock">
+              <div class="codeblock__header">
+                <div class="codeblock__title">Reconstructed prompt structure (not verbatim)</div>
+                <button class="btn btn--ghost copyBtn" type="button" data-copy-target="#code-prompt">Copy</button>
+              </div>
+              <pre><code id="code-prompt">Goal:
+- Build a Rust C compiler that can compile increasingly hard targets.
+
+Process:
+- Read project status files / READMEs first.
+- Choose ONE concrete failing test / build target to improve.
+- Claim work by writing a lock file in current_tasks/.
+- Implement the fix with minimal changes.
+- Run the relevant tests (prefer fast sampling unless deep debugging is needed).
+- Commit and push your changes.
+- Remove the lock file when done.
+- Update progress notes with what you changed and what remains.
+
+Rules of thumb:
+- Avoid huge outputs; write details to logs and mark errors with 'ERROR:' lines for grep.
+- If stuck, write down attempted approaches + hypotheses for the next agent.</code></pre>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <section id="parallel" class="section">
+        <h2>Parallel agents & Git coordination</h2>
+
+        <p>
+          The parallel setup is intentionally bare-bones: each agent runs in its own container, with the upstream Git repo mounted
+          at <code>/upstream</code>. Each agent clones into its own <code>/workspace</code>, works independently, then pushes back upstream.
+        </p>
+
+        <div class="grid2">
+          <div class="card">
+            <div class="card__title">Why Git?</div>
+            <p class="card__body">
+              Git gives you: a shared state, conflict detection (merge conflicts), and a simple “synchronization primitive” without building a custom
+              queue, database, or coordination service.
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="card__title">No orchestration agent</div>
+            <p class="card__body">
+              There was no separate “manager agent” handing out tasks. Each Claude instance decided what to do next, usually choosing the
+              “next most obvious” problem from the environment (tests + docs + logs).
+            </p>
+          </div>
+        </div>
+
+        <h3>Lock files: the key coordination mechanism</h3>
+
+        <p>
+          Agents claimed work by creating a simple lock file inside <code>current_tasks/</code>. If two agents attempted the same lock, Git sync
+          produced a conflict and the second agent had to pick a different task.
+        </p>
+
+        <div class="diagramWrap">
+          <div class="diagram">
+            <svg id="harnessSvg" viewBox="0 0 980 360" role="img" aria-label="Diagram of the agent harness and coordination via git">
+              <defs>
+                <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+                  <feDropShadow dx="0" dy="3" stdDeviation="4" flood-opacity="0.18"/>
+                </filter>
+              </defs>
+
+              <rect x="20" y="30" width="250" height="110" rx="14" class="node" data-node="loop"/>
+              <text x="145" y="70" text-anchor="middle" class="nodeText">Infinite loop</text>
+              <text x="145" y="98" text-anchor="middle" class="nodeSub">spawns Claude Code</text>
+
+              <rect x="20" y="190" width="250" height="140" rx="14" class="node" data-node="agents"/>
+              <text x="145" y="230" text-anchor="middle" class="nodeText">N parallel agents</text>
+              <text x="145" y="258" text-anchor="middle" class="nodeSub">each in a container</text>
+              <text x="145" y="286" text-anchor="middle" class="nodeSub">/workspace clone</text>
+
+              <rect x="345" y="35" width="280" height="135" rx="14" class="node" data-node="repo"/>
+              <text x="485" y="75" text-anchor="middle" class="nodeText">Upstream Git repo</text>
+              <text x="485" y="103" text-anchor="middle" class="nodeSub">mounted at /upstream</text>
+              <text x="485" y="131" text-anchor="middle" class="nodeSub">shared state + history</text>
+
+              <rect x="345" y="210" width="280" height="120" rx="14" class="node" data-node="locks"/>
+              <text x="485" y="250" text-anchor="middle" class="nodeText">Lock files</text>
+              <text x="485" y="278" text-anchor="middle" class="nodeSub">current_tasks/*.txt</text>
+              <text x="485" y="306" text-anchor="middle" class="nodeSub">prevents duplicate task claims</text>
+
+              <rect x="690" y="35" width="270" height="135" rx="14" class="node" data-node="tests"/>
+              <text x="825" y="75" text-anchor="middle" class="nodeText">Tests & verifiers</text>
+              <text x="825" y="103" text-anchor="middle" class="nodeSub">CI enforcement</text>
+              <text x="825" y="131" text-anchor="middle" class="nodeSub">fast sampling mode</text>
+
+              <rect x="690" y="210" width="270" height="120" rx="14" class="node" data-node="logs"/>
+              <text x="825" y="250" text-anchor="middle" class="nodeText">Logs & progress</text>
+              <text x="825" y="278" text-anchor="middle" class="nodeSub">agent_logs/*</text>
+              <text x="825" y="306" text-anchor="middle" class="nodeSub">READMEs + notes</text>
+
+              <!-- arrows -->
+              <path d="M 270 85 L 345 100" class="arrow"/>
+              <path d="M 270 260 L 345 260" class="arrow"/>
+              <path d="M 625 100 L 690 100" class="arrow"/>
+              <path d="M 625 260 L 690 260" class="arrow"/>
+              <path d="M 485 170 L 485 210" class="arrow"/>
+            </svg>
+
+            <div class="diagramHint muted">
+              Tip: click a box to see what it means.
+            </div>
+          </div>
+
+          <aside class="diagramDetail" aria-live="polite">
+            <div class="diagramDetail__title" id="diagramTitle">Click a box 👆</div>
+            <div class="diagramDetail__body" id="diagramBody">
+              This diagram shows the minimal components the author describes: an infinite loop, multiple isolated agents,
+              a shared Git repo, task locks, tests, and log/progress artifacts.
+            </div>
+          </aside>
+        </div>
+
+        <details class="details">
+          <summary>Lock-file algorithm (step-by-step)</summary>
+          <div class="details__body">
+            <ol class="steps">
+              <li><strong>Claim:</strong> write <code>current_tasks/some_task.txt</code> (a “lock”).</li>
+              <li><strong>Work:</strong> implement changes and run verifiers.</li>
+              <li><strong>Sync:</strong> pull from upstream, merge changes, resolve conflicts.</li>
+              <li><strong>Publish:</strong> push your commit(s).</li>
+              <li><strong>Release:</strong> delete the lock file (task is now free/complete).</li>
+              <li><strong>Repeat:</strong> new Claude session in a fresh container.</li>
+            </ol>
+          </div>
+        </details>
+      </section>
+
+      <section id="self-org" class="section">
+        <h2>How agents self-organize</h2>
+
+        <p>
+          There wasn’t a message bus, shared chat room, or central scheduler. The harness relied on a simpler question:
+          <strong>“Can each agent infer what the best next step is from the repo state?”</strong>
+        </p>
+
+        <div class="grid2">
+          <div class="card">
+            <div class="card__title">Primary signals agents used</div>
+            <ul class="card__body bullets">
+              <li>Failing tests / build scripts (what’s broken right now)</li>
+              <li>Progress notes / READMEs (what has already been tried)</li>
+              <li>Issue lists / TODOs (what’s still missing)</li>
+              <li>Git history (recent changes, conflicts, direction)</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <div class="card__title">Typical per-session behavior</div>
+            <ol class="card__body steps">
+              <li>Orient: read docs and recent logs.</li>
+              <li>Pick a concrete failing check to fix.</li>
+              <li>Lock the task file.</li>
+              <li>Implement + run verifiers.</li>
+              <li>Merge/push/unlock.</li>
+            </ol>
+          </div>
+        </div>
+
+        <div class="callout callout--warn">
+          <div class="callout__title">Important: “lock files” don’t solve everything</div>
+          <p class="callout__body">
+            Lock files prevent two agents from claiming the <em>same named task</em>.
+            They do <strong>not</strong> prevent “convergent work” where many agents independently chase the same underlying failure mode
+            (e.g., a single giant kernel-build problem).
+          </p>
+        </div>
+      </section>
+
+      <section id="quality" class="section">
+        <h2>Keeping agents on-track</h2>
+
+        <p>
+          The author emphasizes that the <strong>loop itself is easy</strong>.
+          The hard part is building an environment that makes “doing the right thing” the easiest path for the agent.
+        </p>
+
+        <h3>1) Extremely high-quality tests</h3>
+        <p>
+          If your verifier is even slightly wrong, an autonomous agent will “solve” the wrong problem and keep digging.
+          The post describes investing heavily in compiler test suites, OSS build scripts, and a stricter CI pipeline that prevents regressions.
+        </p>
+
+        <h3>2) Design for Claude’s constraints</h3>
+        <div class="grid2">
+          <div class="card">
+            <div class="card__title">Context window pollution</div>
+            <p class="card__body">
+              Tests should print a few useful lines, log details to files, and label errors so they’re grep-friendly
+              (e.g., <code>ERROR: &lt;reason&gt;</code> on one line).
+            </p>
+          </div>
+          <div class="card">
+            <div class="card__title">Time blindness</div>
+            <p class="card__body">
+              The harness should avoid letting the agent burn hours on huge test runs. Provide a default <code>--fast</code> mode
+              that runs deterministic random subsamples per agent.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="kernel" class="section">
+        <h2>Making the Linux kernel “parallelizable”</h2>
+
+        <p>
+          Early on, parallelization is easy: many failing tests → many agents fix different tests.
+          But a Linux kernel build is effectively <strong>one massive end-to-end test</strong>.
+        </p>
+
+        <div class="callout">
+          <div class="callout__title">The key move: use an oracle to bisect responsibility</div>
+          <p class="callout__body">
+            The author used GCC as a known-good compiler: compile most files with GCC, compile the remaining subset with Claude’s compiler,
+            and see if the kernel still boots. If it fails, narrow the subset further. This turns one giant task into many smaller ones.
+          </p>
+        </div>
+
+        <details class="details">
+          <summary>Why “oracle + refinement” enabled parallel work</summary>
+          <div class="details__body">
+            <p>
+              Once you can isolate failures to smaller sets of files, you can hand different subsets to different agents, and they stop tripping
+              over each other. The post also mentions needing delta debugging to find pairs of files that fail only together.
+            </p>
+          </div>
+        </details>
+      </section>
+
+      <section id="roles" class="section">
+        <h2>Specialized roles</h2>
+
+        <p>
+          Running many agents isn’t only about speed — it also enables <strong>specialization</strong>.
+          In the write-up, agents were assigned distinct “jobs” such as deduplication and performance work.
+        </p>
+
+        <div class="roleTabs" role="tablist" aria-label="Agent roles">
+          <button class="tab is-active" role="tab" aria-selected="true" data-role="core">Core bugfixers</button>
+          <button class="tab" role="tab" aria-selected="false" data-role="dedupe">Deduper</button>
+          <button class="tab" role="tab" aria-selected="false" data-role="perf">Compiler performance</button>
+          <button class="tab" role="tab" aria-selected="false" data-role="codegen">Codegen efficiency</button>
+          <button class="tab" role="tab" aria-selected="false" data-role="rust">Rust design critic</button>
+          <button class="tab" role="tab" aria-selected="false" data-role="docs">Docs keeper</button>
+        </div>
+
+        <div class="rolePanel" id="rolePanel" aria-live="polite"></div>
+      </section>
+
+      <section id="gotchas" class="section">
+        <h2>Gotchas & hands-on learnings</h2>
+
+        <div class="grid2">
+          <details class="details">
+            <summary>Gotcha: tests become the “spec” (and can be wrong)</summary>
+            <div class="details__body">
+              <p>
+                With no active human steering, tests aren’t just “verification”; they’re also the de facto spec. The author notes that the task verifier
+                must be nearly perfect or Claude will optimize for the wrong outcome.
+              </p>
+              <p class="muted">Practical takeaway: invest early in verifiers and regression protection; treat test quality as a first-class deliverable.</p>
+            </div>
+          </details>
+
+          <details class="details">
+            <summary>Gotcha: context pollution destroys velocity</summary>
+            <div class="details__body">
+              <p>
+                Flooding output with thousands of lines wastes context and makes it harder for the agent to spot the signal. The write-up recommends
+                concise console output + grep-friendly log files and summary stats.
+              </p>
+              <p class="muted">Practical takeaway: “structured logs” is not optional for long-running agents.</p>
+            </div>
+          </details>
+
+          <details class="details">
+            <summary>Gotcha: time blindness</summary>
+            <div class="details__body">
+              <p>
+                Left alone, agents can sink hours into extremely slow test runs.
+                The harness used a default fast sampling mode (deterministic per agent, random across VMs) and printed progress only infrequently.
+              </p>
+              <p class="muted">Practical takeaway: make “fast feedback” the default and “full suite” the exception.</p>
+            </div>
+          </details>
+
+          <details class="details">
+            <summary>Gotcha: lock files don’t prevent convergent work</summary>
+            <div class="details__body">
+              <p>
+                When the workload is really one giant problem (like “compile the kernel”), everyone heads toward the same thing anyway.
+                Lock files prevent collisions on the <em>same task name</em>, but can’t invent a decomposition.
+              </p>
+              <p class="muted">Practical takeaway: if parallelism stalls, redesign the harness to create real independent units of work.</p>
+            </div>
+          </details>
+
+          <details class="details">
+            <summary>Gotcha: merge conflicts are frequent (but survivable)</summary>
+            <div class="details__body">
+              <p>
+                Frequent merges are expected when many agents push to one repo.
+                The post notes merge conflicts were common, and Claude generally handled them, but this is real overhead.
+              </p>
+              <p class="muted">Practical takeaway: expect merge overhead; keep changes small; encourage task-level isolation.</p>
+            </div>
+          </details>
+
+          <details class="details">
+            <summary>Gotcha: an agent can shoot the harness</summary>
+            <div class="details__body">
+              <p>
+                A real example: an agent accidentally ran <code>pkill -9 bash</code>, killing the loop that was keeping it alive.
+              </p>
+              <p class="muted">Practical takeaway: run in containers and sandbox permissions; assume the agent may run destructive commands.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section id="simulator" class="section">
+        <h2>Interactive simulator: lock files, merge conflicts, and “giant tasks”</h2>
+
+        <p>
+          This simulator is a <strong>toy model</strong> that helps build intuition for the coordination mechanism described in the write-up:
+          Git-based locking + merging works great when you have many distinct tasks, and works poorly when the problem is one giant bottleneck.
+        </p>
+
+        <div class="simControls">
+          <label class="field">
+            <span class="field__label">Scenario</span>
+            <select id="scenarioSelect" class="select">
+              <option value="tests">Many independent tests</option>
+              <option value="giant">One giant kernel build</option>
+              <option value="oracle">Kernel build with GCC oracle decomposition</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span class="field__label">Agents</span>
+            <input id="agentsRange" type="range" min="1" max="16" value="8"/>
+            <span id="agentsValue" class="pill">8</span>
+          </label>
+
+          <label class="field">
+            <span class="field__label">Merge conflict rate</span>
+            <input id="conflictRange" type="range" min="0" max="100" value="15"/>
+            <span id="conflictValue" class="pill">15%</span>
+          </label>
+
+          <div class="controls">
+            <button id="btnStart" class="btn" type="button">Start</button>
+            <button id="btnStep" class="btn btn--ghost" type="button">Step</button>
+            <button id="btnReset" class="btn btn--ghost" type="button">Reset</button>
+          </div>
+        </div>
+
+        <div class="simGrid">
+          <div class="card">
+            <div class="card__title">Progress</div>
+            <div class="meter">
+              <div class="meter__bar" id="progressBar" style="width:0%"></div>
+            </div>
+            <div class="simStats" id="simStats"></div>
+          </div>
+
+          <div class="card">
+            <div class="card__title">Agents</div>
+            <div class="agentList" id="agentList"></div>
+          </div>
+
+          <div class="card simLog">
+            <div class="card__title">Event log</div>
+            <div class="log" id="eventLog" role="log" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <details class="details">
+          <summary>How to interpret the events</summary>
+          <div class="details__body">
+            <ul class="bullets">
+              <li><strong>LOCK</strong> → agent claims a task (analogous to writing a file in <code>current_tasks/</code>).</li>
+              <li><strong>WORK</strong> → agent implements and tests.</li>
+              <li><strong>MERGE</strong> → agent pulls/merges and may hit conflicts.</li>
+              <li><strong>PUSH</strong> → agent publishes changes and releases the lock.</li>
+            </ul>
+          </div>
+        </details>
+      </section>
+
+      <section id="references" class="section">
+        <h2>References</h2>
+        <ul class="refs">
+          <li>
+            <a href="https://www.anthropic.com/engineering/building-c-compiler" target="_blank" rel="noopener">Anthropic Engineering: Building a C compiler with a team of parallel Claudes</a>
+          </li>
+          <li>
+            <a href="https://github.com/anthropics/claudes-c-compiler" target="_blank" rel="noopener">GitHub: anthropics/claudes-c-compiler</a>
+          </li>
+          <li>
+            <a href="https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents" target="_blank" rel="noopener">Anthropic Engineering: Effective harnesses for long-running agents (background)</a>
+          </li>
+        </ul>
+
+        <div class="footer">
+          <div class="muted">
+            Built as a static site (HTML/CSS/JS). No tracking, no external dependencies.
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
